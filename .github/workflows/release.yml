@@ -1,0 +1,288 @@
+name: Release Scena
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Scena version to release, e.g. 0.1.0 (a leading v is accepted)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Build and upload artifacts without creating a GitHub Release'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Normalize the version and verify the Scena tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.SCENA_REPO_TOKEN }}
+          VERSION_INPUT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VERSION_INPUT#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "版本号 '$VERSION_INPUT' 不合法，需为三段数字 semver（如 0.1.0）" >&2
+            exit 1
+          fi
+          tag="v${version}"
+          if ! response="$(gh api "repos/colmugx/Scena/git/ref/tags/${tag}" 2>&1)"; then
+            case "$response" in
+              *"HTTP 404"*) echo "Scena 中不存在 tag ${tag}，终止" >&2 ;;
+              *"HTTP 401"*) echo "查询 Scena tag 失败：SCENA_REPO_TOKEN 无效或已过期（HTTP 401）" >&2 ;;
+              *"HTTP 403"*) echo "查询 Scena tag 失败：SCENA_REPO_TOKEN 无权限或触发限流（HTTP 403）" >&2 ;;
+              *) echo "查询 Scena tag 失败（网络或其他错误）：${response}" >&2 ;;
+            esac
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Scena tag ${tag} exists"
+
+  package:
+    name: ${{ matrix.label }}
+    needs: plan
+    # The source production job lives in the protected production-signing environment.
+    environment: production-signing
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: darwin-arm64, runner: macos-15, target: darwin/arm64 }
+          - { label: windows-amd64, runner: windows-2022, target: windows/amd64 }
+          - { label: linux-amd64, runner: ubuntu-24.04, target: linux/amd64 }
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: colmugx/Scena
+          ref: ${{ needs.plan.outputs.tag }}
+          token: ${{ secrets.SCENA_REPO_TOKEN }}
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Check Scena mygo.json version
+        env:
+          EXPECTED_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')"
+          if [ "$actual" != "$EXPECTED_VERSION" ]; then
+            echo "Scena mygo.json 版本 ${actual} 与输入版本 ${EXPECTED_VERSION} 不一致，终止" >&2
+            exit 1
+          fi
+
+      - name: Check required signing secrets
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
+        run: |
+          set -euo pipefail
+          missing=()
+          case "$RUNNER_OS" in
+            macOS)
+              for name in MACOS_CERTIFICATE MACOS_CERTIFICATE_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; do
+                if [ -z "${!name:-}" ]; then missing+=("$name"); fi
+              done
+              ;;
+            Windows)
+              if [ -z "${WINDOWS_SIGN_COMMAND:-}" ]; then
+                for name in WINDOWS_CERTIFICATE WINDOWS_CERTIFICATE_PASSWORD; do
+                  if [ -z "${!name:-}" ]; then missing+=("$name"); fi
+                done
+              fi
+              ;;
+          esac
+          if [ "${#missing[@]}" -ne 0 ]; then
+            printf 'missing signing secrets: %s\n' "${missing[*]}" >&2
+            exit 1
+          fi
+
+      - name: Build the native core
+        uses: ./.github/actions/build-core
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Install the Linux desktop stack
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus-x11 libgtk-3-0t64 xvfb
+
+      - name: Test the native client
+        env:
+          CGO_ENABLED: "0"
+          SCENA_PREFS_DIR: ${{ runner.temp }}/scena-test-prefs
+        run: go test . ./client/... ./desktop ./go_bridge ./harness ./locales ./tools/updateverify -count=1 -timeout 600s
+
+      - name: Import the Developer ID certificate and the notary credentials
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/apple-signing
+        with:
+          certificate: ${{ secrets.MACOS_CERTIFICATE }}
+          certificate-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          apple-id: ${{ secrets.APPLE_ID }}
+          team-id: ${{ secrets.APPLE_TEAM_ID }}
+          app-password: ${{ secrets.APPLE_APP_PASSWORD }}
+
+      - name: Write the Authenticode signer
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-signing
+        with:
+          certificate: ${{ secrets.WINDOWS_CERTIFICATE }}
+          certificate-password: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          sign-command: ${{ secrets.WINDOWS_SIGN_COMMAND }}
+          timestamp-url: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+
+      - name: Preflight the machine, the mode and the version
+        run: |
+          python tools/ci_package.py preflight \
+            --target ${{ matrix.target }} \
+            --mode production
+
+      - name: Package and sign
+        run: |
+          python tools/ci_package.py package \
+            --target ${{ matrix.target }} \
+            --mode production \
+            --out build/dist
+
+      - name: Collect the artifacts by name
+        run: |
+          python tools/ci_package.py collect \
+            --target ${{ matrix.target }} \
+            --mode production \
+            --out build/dist \
+            --into build/artifacts/${{ matrix.label }}
+
+      - name: Verify them
+        run: |
+          python tools/ci_package.py verify \
+            --target ${{ matrix.target }} \
+            --mode production \
+            --artifacts build/artifacts/${{ matrix.label }} \
+            --out build/dist
+
+      - name: Install and run them
+        run: |
+          python tools/ci_package.py smoke \
+            --target ${{ matrix.target }} \
+            --mode production \
+            --artifacts build/artifacts/${{ matrix.label }}
+
+      - name: Upload the artifacts of this platform
+        uses: actions/upload-artifact@v4
+        with:
+          name: scena-production-${{ matrix.label }}
+          path: build/artifacts/${{ matrix.label }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Delete the keychain and the certificate
+        if: always() && runner.os == 'macOS'
+        uses: ./.github/actions/apple-signing
+        with:
+          mode: cleanup
+
+      - name: Delete the Authenticode signer
+        if: always() && runner.os == 'Windows'
+        uses: ./.github/actions/windows-signing
+        with:
+          mode: cleanup
+
+  release:
+    name: GitHub Release
+    needs: [plan, package]
+    if: ${{ inputs.dry_run == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: colmugx/Scena
+          ref: ${{ needs.plan.outputs.tag }}
+          token: ${{ secrets.SCENA_REPO_TOKEN }}
+          persist-credentials: false
+      - name: Record the Scena source commit
+        id: source
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          path: build/artifacts
+          pattern: scena-production-*
+      - name: Join the three platforms
+        run: |
+          python tools/ci_package.py summary \
+            --artifacts build/artifacts \
+            --mode production \
+            --prefix scena-production-
+      - name: Stage release assets
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          while IFS= read -r -d '' file; do
+            platform="${file#build/artifacts/}"
+            platform="${platform%%/*}"
+            name="$(basename "$file")"
+            case "$name" in
+              ci-artifacts.json|ci-artifacts.sha256) name="${platform}-${name}" ;;
+            esac
+            cp "$file" "release-assets/$name"
+          done < <(find build/artifacts -mindepth 2 -type f -print0)
+          cp build/artifacts/release-manifest.json release-assets/scena-release-manifest.json
+      - name: Write release notes
+        run: |
+          {
+            echo "Source repository: colmugx/Scena"
+            echo "Source commit: ${{ steps.source.outputs.sha }}"
+            echo "Runners: macos-15, windows-2022, ubuntu-24.04"
+            echo "Built at: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+          } > release-notes.md
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mapfile -d '' assets < <(find release-assets -type f -print0 | sort -z)
+          gh release create "$TAG" "${assets[@]}" \
+            --title "Scena $TAG" \
+            --notes-file release-notes.md
