@@ -47,6 +47,9 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ secrets.SCENA_REPO_TOKEN }}
+          RELEASE_REPO_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run }}
           VERSION_INPUT: ${{ inputs.version }}
           SIGNING_MODE_INPUT: ${{ inputs.signing_mode }}
         run: |
@@ -74,6 +77,12 @@ jobs:
               *) echo "查询 Scena tag 失败（网络或其他错误）：${response}" >&2 ;;
             esac
             exit 1
+          fi
+          if [ "$DRY_RUN" != "true" ]; then
+            if GH_TOKEN="$RELEASE_REPO_TOKEN" gh release view "$tag" --repo "$TARGET_REPO" --json tagName >/dev/null 2>&1; then
+              echo "${TARGET_REPO} 已存在 Release ${tag}，请先递增版本号或开启 dry_run" >&2
+              exit 1
+            fi
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -394,7 +403,16 @@ jobs:
             name="$(basename "$file")"
             case "$name" in
               ci-artifacts.json|ci-artifacts.sha256) name="${platform}-${name}" ;;
+              install.sh)
+                if [[ "$platform" != *linux-* ]]; then
+                  name="${platform}-${name}"
+                fi
+                ;;
             esac
+            if [ -e "release-assets/$name" ]; then
+              echo "重复的发布资产文件名: $name (来自 $file)" >&2
+              exit 1
+            fi
             cp "$file" "release-assets/$name"
           done < <(find build/artifacts -mindepth 2 -type f -print0)
           cp build/artifacts/release-manifest.json release-assets/scena-release-manifest.json
