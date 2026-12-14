@@ -7,6 +7,14 @@ on:
         description: 'Scena version to release, e.g. 0.1.0 (a leading v is accepted)'
         required: true
         type: string
+      signing_mode:
+        description: 'adhoc (macOS ad-hoc, unsigned Windows/Linux + Sigstore attestation, pre-release) or production (Developer ID & Authenticode)'
+        required: false
+        type: choice
+        options:
+          - adhoc
+          - production
+        default: adhoc
       dry_run:
         description: 'Build and upload artifacts without creating a GitHub Release'
         required: false
@@ -32,12 +40,15 @@ jobs:
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
+      signing_mode: ${{ steps.resolve.outputs.signing_mode }}
+      package_mode: ${{ steps.resolve.outputs.package_mode }}
     steps:
       - name: Normalize the version and verify the Scena tag
         id: resolve
         env:
           GH_TOKEN: ${{ secrets.SCENA_REPO_TOKEN }}
           VERSION_INPUT: ${{ inputs.version }}
+          SIGNING_MODE_INPUT: ${{ inputs.signing_mode }}
         run: |
           set -euo pipefail
           version="${VERSION_INPUT#v}"
@@ -45,6 +56,15 @@ jobs:
             echo "版本号 '$VERSION_INPUT' 不合法，需为三段数字 semver（如 0.1.0）" >&2
             exit 1
           fi
+          signing_mode="${SIGNING_MODE_INPUT:-adhoc}"
+          case "$signing_mode" in
+            adhoc) package_mode="qa" ;;
+            production) package_mode="production" ;;
+            *)
+              echo "签名模式 '$signing_mode' 不合法，仅支持 adhoc 或 production" >&2
+              exit 1
+              ;;
+          esac
           tag="v${version}"
           if ! response="$(gh api "repos/colmugx/Scena/git/ref/tags/${tag}" 2>&1)"; then
             case "$response" in
@@ -57,11 +77,114 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "Scena tag ${tag} exists"
+          echo "signing_mode=$signing_mode" >> "$GITHUB_OUTPUT"
+          echo "package_mode=$package_mode" >> "$GITHUB_OUTPUT"
+          echo "Scena tag ${tag} exists (signing_mode=${signing_mode}, package_mode=${package_mode})"
 
-  package:
-    name: ${{ matrix.label }}
+  package_adhoc:
+    name: ${{ matrix.label }} (adhoc)
     needs: plan
+    if: needs.plan.outputs.signing_mode == 'adhoc'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: darwin-arm64, runner: macos-15, target: darwin/arm64 }
+          - { label: windows-amd64, runner: windows-2022, target: windows/amd64 }
+          - { label: linux-amd64, runner: ubuntu-24.04, target: linux/amd64 }
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: colmugx/Scena
+          ref: ${{ needs.plan.outputs.tag }}
+          token: ${{ secrets.SCENA_REPO_TOKEN }}
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Check Scena mygo.json version
+        env:
+          EXPECTED_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')"
+          if [ "$actual" != "$EXPECTED_VERSION" ]; then
+            echo "Scena mygo.json 版本 ${actual} 与输入版本 ${EXPECTED_VERSION} 不一致，终止" >&2
+            exit 1
+          fi
+
+      - name: Build the native core
+        uses: ./.github/actions/build-core
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Install the Linux desktop stack
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus-x11 libgtk-3-0t64 xvfb
+
+      - name: Test the native client
+        env:
+          CGO_ENABLED: "0"
+          SCENA_PREFS_DIR: ${{ runner.temp }}/scena-test-prefs
+        run: go test . ./client/... ./desktop ./go_bridge ./harness ./locales ./tools/updateverify -count=1 -timeout 600s
+
+      - name: Preflight the machine, the mode and the version
+        run: |
+          python tools/ci_package.py preflight \
+            --target ${{ matrix.target }} \
+            --mode qa
+
+      - name: Package (ad-hoc on macOS, unsigned on Windows and Linux)
+        run: |
+          python tools/ci_package.py package \
+            --target ${{ matrix.target }} \
+            --mode qa \
+            --out build/dist
+
+      - name: Collect the artifacts by name
+        run: |
+          python tools/ci_package.py collect \
+            --target ${{ matrix.target }} \
+            --mode qa \
+            --out build/dist \
+            --into build/artifacts/${{ matrix.label }}
+
+      - name: Verify them
+        run: |
+          python tools/ci_package.py verify \
+            --target ${{ matrix.target }} \
+            --mode qa \
+            --artifacts build/artifacts/${{ matrix.label }} \
+            --out build/dist
+
+      - name: Install and run them
+        run: |
+          python tools/ci_package.py smoke \
+            --target ${{ matrix.target }} \
+            --mode qa \
+            --artifacts build/artifacts/${{ matrix.label }}
+
+      - name: Upload the artifacts of this platform
+        uses: actions/upload-artifact@v4
+        with:
+          name: scena-qa-${{ matrix.label }}
+          path: build/artifacts/${{ matrix.label }}
+          if-no-files-found: error
+          retention-days: 14
+
+  package_production:
+    name: ${{ matrix.label }} (production)
+    needs: plan
+    if: needs.plan.outputs.signing_mode == 'production'
     # The source production job lives in the protected production-signing environment.
     environment: production-signing
     runs-on: ${{ matrix.runner }}
@@ -87,6 +210,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+
       - name: Check Scena mygo.json version
         env:
           EXPECTED_VERSION: ${{ needs.plan.outputs.version }}
@@ -224,12 +348,19 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [plan, package]
-    if: ${{ inputs.dry_run == false }}
+    needs: [plan, package_adhoc, package_production]
+    if: >-
+      always() &&
+      inputs.dry_run == false &&
+      needs.plan.result == 'success' &&
+      ((needs.plan.outputs.signing_mode == 'adhoc' && needs.package_adhoc.result == 'success') ||
+       (needs.plan.outputs.signing_mode == 'production' && needs.package_production.result == 'success'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -246,14 +377,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: build/artifacts
-          pattern: scena-production-*
+          pattern: scena-${{ needs.plan.outputs.package_mode }}-*
       - name: Join the three platforms
         run: |
           python tools/ci_package.py summary \
             --artifacts build/artifacts \
-            --mode production \
-            --prefix scena-production-
-      - name: Stage release assets
+            --mode ${{ needs.plan.outputs.package_mode }} \
+            --prefix scena-${{ needs.plan.outputs.package_mode }}-
+      - name: Stage release assets and checksums
         run: |
           set -euo pipefail
           mkdir -p release-assets
@@ -267,22 +398,71 @@ jobs:
             cp "$file" "release-assets/$name"
           done < <(find build/artifacts -mindepth 2 -type f -print0)
           cp build/artifacts/release-manifest.json release-assets/scena-release-manifest.json
+          (
+            cd release-assets
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -print0 \
+              | sort -z \
+              | xargs -0 -r sha256sum \
+              | sed 's|  \./|  |' > SHA256SUMS
+          )
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: release-assets/*
       - name: Write release notes
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          SIGNING_MODE: ${{ needs.plan.outputs.signing_mode }}
+          PACKAGE_MODE: ${{ needs.plan.outputs.package_mode }}
+          TARGET_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           {
-            echo "Source repository: colmugx/Scena"
-            echo "Source commit: ${{ steps.source.outputs.sha }}"
-            echo "Runners: macos-15, windows-2022, ubuntu-24.04"
-            echo "Built at: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            printf 'Source repository: colmugx/Scena\n'
+            printf 'Source commit: %s\n' "$SOURCE_SHA"
+            printf 'Signing mode: %s (package mode: %s)\n' "$SIGNING_MODE" "$PACKAGE_MODE"
+            printf 'Runners: macos-15, windows-2022, ubuntu-24.04\n'
+            printf 'Built at: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            if [ "$SIGNING_MODE" = "adhoc" ]; then
+              cat << 'EOF'
+
+          ### Signing notice (temporary pre-release)
+
+          - **macOS (`darwin-arm64`):** Ad-hoc signed (`-`), not notarized. If Gatekeeper blocks the app after copying it to `/Applications`, run:
+            ```sh
+            xattr -dr com.apple.quarantine /Applications/Scena.app
+            ```
+          - **Windows (`windows-amd64`):** Unsigned (no Authenticode certificate configured yet). Windows Defender SmartScreen will display an unknown-publisher warning.
+          - **Linux (`linux-amd64`):** Unsigned archive.
+          EOF
+            fi
+            cat << 'EOF'
+
+          ### Integrity and provenance verification
+
+          All release assets are covered by `SHA256SUMS` and GitHub Artifact Attestations (Sigstore):
+          ```sh
+          EOF
+            printf 'gh attestation verify <downloaded-file> --repo %s\n' "$TARGET_REPO"
+            cat << 'EOF'
+          sha256sum -c SHA256SUMS --ignore-missing
+          ```
+          EOF
           } > release-notes.md
       - name: Create the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.plan.outputs.tag }}
+          SIGNING_MODE: ${{ needs.plan.outputs.signing_mode }}
         run: |
           set -euo pipefail
           mapfile -d '' assets < <(find release-assets -type f -print0 | sort -z)
+          extra_args=()
+          if [ "$SIGNING_MODE" = "adhoc" ]; then
+            extra_args+=(--prerelease)
+          fi
           gh release create "$TAG" "${assets[@]}" \
             --title "Scena $TAG" \
-            --notes-file release-notes.md
+            --notes-file release-notes.md \
+            "${extra_args[@]}"
