@@ -147,16 +147,24 @@ jobs:
         run: go test . ./client/... ./desktop ./go_bridge ./harness ./locales ./tools/updateverify -count=1 -timeout 600s
 
       - name: Preflight the machine, the mode and the version
+        env:
+          SCENA_UPDATE_PUBLIC_KEY: ${{ secrets.SCENA_UPDATE_PUBLIC_KEY }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
         run: |
           python tools/ci_package.py preflight \
             --target ${{ matrix.target }} \
-            --mode qa
+            --mode qa \
+            --github-updates
 
       - name: Package (ad-hoc on macOS, unsigned on Windows and Linux)
+        env:
+          SCENA_UPDATE_PUBLIC_KEY: ${{ secrets.SCENA_UPDATE_PUBLIC_KEY }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
         run: |
           python tools/ci_package.py package \
             --target ${{ matrix.target }} \
             --mode qa \
+            --github-updates \
             --out build/dist
 
       - name: Collect the artifacts by name
@@ -164,14 +172,19 @@ jobs:
           python tools/ci_package.py collect \
             --target ${{ matrix.target }} \
             --mode qa \
+            --github-updates \
             --out build/dist \
             --into build/artifacts/${{ matrix.label }}
 
       - name: Verify them
+        env:
+          SCENA_UPDATE_PUBLIC_KEY: ${{ secrets.SCENA_UPDATE_PUBLIC_KEY }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
         run: |
           python tools/ci_package.py verify \
             --target ${{ matrix.target }} \
             --mode qa \
+            --github-updates \
             --artifacts build/artifacts/${{ matrix.label }} \
             --out build/dist
 
@@ -300,16 +313,24 @@ jobs:
           timestamp-url: ${{ vars.WINDOWS_TIMESTAMP_URL }}
 
       - name: Preflight the machine, the mode and the version
+        env:
+          SCENA_UPDATE_PUBLIC_KEY: ${{ secrets.SCENA_UPDATE_PUBLIC_KEY }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
         run: |
           python tools/ci_package.py preflight \
             --target ${{ matrix.target }} \
-            --mode production
+            --mode production \
+            --github-updates
 
       - name: Package and sign
+        env:
+          SCENA_UPDATE_PUBLIC_KEY: ${{ secrets.SCENA_UPDATE_PUBLIC_KEY }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
         run: |
           python tools/ci_package.py package \
             --target ${{ matrix.target }} \
             --mode production \
+            --github-updates \
             --out build/dist
 
       - name: Collect the artifacts by name
@@ -317,14 +338,19 @@ jobs:
           python tools/ci_package.py collect \
             --target ${{ matrix.target }} \
             --mode production \
+            --github-updates \
             --out build/dist \
             --into build/artifacts/${{ matrix.label }}
 
       - name: Verify them
+        env:
+          SCENA_UPDATE_PUBLIC_KEY: ${{ secrets.SCENA_UPDATE_PUBLIC_KEY }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
         run: |
           python tools/ci_package.py verify \
             --target ${{ matrix.target }} \
             --mode production \
+            --github-updates \
             --artifacts build/artifacts/${{ matrix.label }} \
             --out build/dist
 
@@ -480,7 +506,10 @@ jobs:
           if [ "$SIGNING_MODE" = "adhoc" ]; then
             extra_args+=(--prerelease)
           fi
+          # --target main makes gh create the tag in this repository instead of
+          # treating the checked-out Scena tag as an unpushed local tag.
           gh release create "$TAG" "${assets[@]}" \
+            --target main \
             --title "Scena $TAG" \
             --notes-file release-notes.md \
             "${extra_args[@]}"
